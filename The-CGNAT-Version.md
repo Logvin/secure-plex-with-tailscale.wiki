@@ -156,15 +156,81 @@ The community has a more direct version of this argument: [justfuckingusetailsca
 
 ---
 
-## What Tailscale doesn't fix
+## Tailscale Funnel: when you DO need public exposure
 
-Worth being honest about the boundary:
+The default Tailscale mesh only works between devices that both have a Tailscale agent installed. If a relative wants to watch Plex from their iPad without installing anything, the basic mesh isn't enough on its own.
 
-- **Sharing with non-Tailscale users.** If you want to give Plex access to a family member who doesn't have a Tailscale agent installed, they still come in via plex.tv's relay (which is Plex's own CGNAT-mitigation, separate from Tailscale's). Tailscale solves remote access for devices you control, not for anonymous public sharing.
-- **Public-facing services.** For a service that needs to be world-reachable on a custom domain with no client install (like a public blog or a SaaS landing page), Tailscale Funnel covers some cases, but you're often better served by Cloudflare Tunnel or an outbound-tunneling load balancer.
+**Tailscale Funnel** fills that gap. Funnel exposes a single service on your tailnet to the public internet via Tailscale's relay network, at a `*.<your-tailnet>.ts.net` hostname with automatic HTTPS. From the consumer's side, it looks like a normal HTTPS URL. From your side, no port forwarding required, no public IP needed, works behind CGNAT.
+
+This is the second half of the CGNAT escape: the tailnet handles devices you control (the *arr stack, your SSH access, your dev tools), and Funnel handles the one or two services you want to share with people outside your tailnet (most commonly, Plex).
+
+### Pattern: Plex behind CGNAT via Funnel
+
+The exact configuration is small but specific. Three places have to agree on what's exposed and where.
+
+1. **Enable the Tailscale prerequisites** (one-time):
+   - Admin Console → DNS → **HTTPS Certificates** → Enable
+   - Admin Console → DNS → **MagicDNS** → Enable (usually on by default)
+
+2. **Install Tailscale on your Plex server** if it isn't already, and join the tailnet.
+
+3. **Reset any existing Serve/Funnel config** (skip if you've never configured it):
+   ```bash
+   tailscale serve reset
+   ```
+
+4. **Expose Plex via Funnel**:
+   ```bash
+   tailscale funnel --bg --https=443 localhost:32400
+   ```
+   The `--bg` makes Funnel persist across reboots. `--https=443` tells Funnel to listen on the standard HTTPS port. `localhost:32400` is the local Plex Media Server port.
+
+5. **Verify** with `tailscale funnel status`. You're looking for this exact shape:
+
+   ```
+   # Funnel on:
+   #     - https://your-host.your-tailnet.ts.net
+
+   https://your-host.your-tailnet.ts.net (Funnel on)
+   |-- / proxy http://localhost:32400
+   ```
+
+   One line per handler, direct from Funnel to `localhost:32400`. If you see intermediate ports like `:10000` or a two-hop config (`Funnel → some internal port → localhost:32400`), the config is broken — back to step 3 and reset.
+
+6. **Configure Plex Media Server**:
+   - Settings → **Remote Access** → **Disable**. This is critical. Plex's built-in remote access will fight Funnel for the role of "how Plex clients reach this server." Disable it so Funnel is the sole path.
+   - Settings → Network → **Custom server access URLs** → set to:
+     ```
+     https://your-host.your-tailnet.ts.net:443
+     ```
+     **Note the `:443` suffix, NOT `:32400`.** Funnel terminates the public HTTPS connection on 443 and proxies internally to 32400. Putting `:32400` in this field sends Plex clients to the wrong port and they fail to connect.
+   - Save and restart Plex Media Server.
+
+7. **Verify from a device that isn't on your tailnet** (phone on cellular is the easiest test). Open the Plex app, sign in, and connect to your server. You should see it as available even though the client has no Tailscale agent installed.
+
+### What this unlocks
+
+After this pattern:
+- Your family / friends / shared accounts can stream Plex without installing anything
+- Your homelab still has zero public ports open (Plex's 32400 is bound to `localhost` only; Funnel is the only path in)
+- Your other services (Sonarr, Radarr, etc.) stay private behind the tailnet
+- CGNAT is fully sidestepped — the same outbound mesh that powers Tailscale also powers Funnel
+
+The cost: Funnel traffic goes through Tailscale's relays (not direct peer-to-peer), so there's some bandwidth overhead vs. a hypothetical direct connection. For Plex streaming this is rarely the bottleneck (the consumer's ISP and your uplink almost always dominate), but worth knowing.
+
+### Related reading
+
+[Bypassing CGNAT for Plex with Tailscale Funnels](https://richay.au/bypassing-cgnat-for-plex-with-tailscale-funnels/) is a clean, well-written walkthrough of this same pattern with screenshots of the Plex UI.
+
+---
+
+## What Tailscale still doesn't fix
+
+Honest boundaries even after Funnel:
+
+- **Public services on a custom domain with no Tailscale infrastructure.** If you want `myblog.example.com` to resolve to your homelab from anywhere with no `.ts.net` URL anywhere in the chain, Funnel doesn't help. You'd want Cloudflare Tunnel or a similar outbound-tunneling load balancer.
 - **Slow uplinks.** CGNAT doesn't affect throughput, but the ISPs that lean heavily on CGNAT (mobile, Starlink) often have asymmetric or congested uplinks. Tailscale doesn't change physics.
-
-The "ideal" Tailscale customer is anyone who wants identity-bound access to services they control. The bad fit is "I want to host a public-facing service on my CGNAT'd connection." Different problem.
+- **Multiple simultaneous public services on the same node via Funnel.** Funnel is designed for "one service per node, on port 443." If you want to publicly expose multiple things from the same host, you'd run multiple Tailscale nodes or front everything with your own reverse proxy.
 
 ---
 

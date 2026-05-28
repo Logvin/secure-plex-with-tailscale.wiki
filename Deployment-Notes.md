@@ -90,6 +90,76 @@ real-world configuration friction lives.
 
 ---
 
+## Plex via Tailscale Funnel: the `:443` vs `:32400` URL trap
+
+**Symptom**
+You've set up Tailscale Funnel to expose Plex publicly so people without
+Tailscale can stream from your CGNAT'd home server. Funnel reports
+running, the `*.ts.net` URL resolves, but Plex clients can't connect
+remotely. The Custom server access URLs field keeps "going back" to
+`:32400` after you save it as something else, or the field just doesn't
+work and you can't tell why.
+
+**Cause**
+Funnel terminates the public HTTPS connection on port **443**, then
+proxies internally to Plex on **32400** on the local host. Plex's
+"Custom server access URLs" field needs the EXTERNAL URL that clients
+will hit (`:443`), not the INTERNAL port that Plex itself listens on
+(`:32400`). Putting `:32400` in the field sends external Plex clients
+to a port that the Funnel relay isn't listening on, and the connection
+fails silently.
+
+The reason Plex appears to "reset" the field to `:32400` is that
+Plex's Remote Access feature, if enabled, periodically overwrites the
+URL with what it thinks your server is reachable at — usually using
+the actual Plex port. As long as Remote Access is enabled, your manual
+edits get clobbered.
+
+**Fix**
+
+1. **Disable Plex's built-in Remote Access** (Settings → Remote Access
+   → Disable). Funnel becomes the sole remote-access path; you don't
+   want Plex fighting it.
+2. **Set Custom server access URLs to** `https://<host>.<tailnet>.ts.net:443`
+   (explicit `:443`, even though it's the default HTTPS port — Plex's
+   URL handling sometimes requires the explicit port).
+3. **Save** and restart Plex Media Server. The field should now stick.
+
+**Common adjacent failure: two-hop Funnel config**
+
+If `tailscale funnel status` shows something like this:
+
+```
+https://host.tailnet.ts.net:10000 (tailnet only)
+|-- / proxy http://localhost:32400
+
+https://host.tailnet.ts.net (Funnel on)
+|-- / proxy https+insecure://localhost:10000
+```
+
+That's a broken two-hop configuration: Funnel on 443 → an intermediate
+Serve port (10000 here) → localhost:32400. It can happen if you ran
+both `tailscale serve` and `tailscale funnel` commands at different
+times and the configs got layered. Reset and re-do:
+
+```bash
+tailscale serve reset
+tailscale funnel --bg --https=443 localhost:32400
+tailscale funnel status
+```
+
+After the reset, `tailscale funnel status` should show ONE handler
+going directly from Funnel to `http://localhost:32400`:
+
+```
+https://host.tailnet.ts.net (Funnel on)
+|-- / proxy http://localhost:32400
+```
+
+That's the shape that works.
+
+---
+
 ## Tailscale Serve strips the matched URL prefix before proxying
 
 **Symptom**
