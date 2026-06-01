@@ -67,6 +67,23 @@ flowchart LR
     class Client,Server,Router good
 ```
 
+**Why doesn't the broken loop just work?**
+
+Reading the "before" diagram literally, the packet eventually reaches the server, so it looks like everything should function (slowly). In practice the loop breaks at one of several places, which is why this gotcha is so confusing — different setups fail in different ways:
+
+1. **The subnet router can't forward the decrypted packet back to the LAN.** The router decrypts the WireGuard payload, sees `dst = 192.168.1.20`, and tries to send it back out the same physical interface the encrypted packet just arrived on. A few common reasons that drops:
+   - **Non-Linux subnet routers** (Android, iOS, some appliances) often don't have full IP forwarding enabled. The decrypted packet gets silently dropped.
+   - **Reverse-path filtering** (`net.ipv4.conf.all.rp_filter`) drops packets where the source IP "should be" reachable via a different interface than the one the packet arrived on. The decrypted inner packet claims `src = 192.168.1.10` but arrived via `tailscale0`, not the LAN interface that the kernel knows owns `192.168.1.0/24`. Strict rp_filter is the default in many Linux distros.
+   - **Hairpin NAT** (forwarding traffic back out the interface it would normally arrive on) is handled inconsistently across networking stacks.
+
+2. **Asymmetric return path.** Even if the request makes it to the server, the server's reply doesn't necessarily come back the same way. If the server is also a tailnet client that accepted the conflicting route, the reply goes out *its* `tailscale0`, through the subnet router, back to the original client — but the client's stateful connection tracking expected a reply via the same interface (or vice versa). TCP connections often stall or RST. ICMP echo sometimes survives, sometimes doesn't, depending on conntrack behavior.
+
+3. **The decision is non-deterministic and can flip mid-session.** With two equal-prefix routes installed, the OS picks one based on interface metric or routing-table order at the moment of lookup. DHCP renewals, Tailscale reconnects, NIC bounces, or even a `tailscale set` command can flip which route is preferred, and connections that were working start failing (or vice versa).
+
+The net effect is "ping sometimes works, TCP fails more often than ICMP, the symptoms change every time you touch the network, and the diagnostic logs don't point at any single component." A brittle architecture that occasionally happens to function, not a clean break.
+
+The fix isn't to make the loop work better. It's to remove the route conflict so the loop doesn't form in the first place.
+
 **Fix**
 
 Three options, in order from cleanest to hackiest:
