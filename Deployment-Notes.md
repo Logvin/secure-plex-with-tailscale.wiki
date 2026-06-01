@@ -25,6 +25,48 @@ Both routes have identical prefix lengths (`/24` vs `/24`), so longest-prefix-ma
 
 This is a documented known issue: [tailscale/tailscale#1227](https://github.com/tailscale/tailscale/issues/1227). It catches people because the standard subnet router quick-start doesn't warn about the same-LAN case.
 
+**Visualizing the routing conflict**
+
+Before (broken). The subnet router advertises the same `/24` as the native LAN. The client's routing table has two `/24` entries pointing at the same destination via different interfaces. The OS often picks the Tailscale interface, so local traffic round-trips out through the tailnet, back through the subnet router, then onto the LAN to the server:
+
+```mermaid
+flowchart LR
+    subgraph LAN["LAN: 192.168.1.0/24"]
+        Client["Client<br/>192.168.1.10"]
+        Server["Server<br/>192.168.1.20"]
+        Router["Subnet Router<br/>192.168.1.5<br/>advertises 192.168.1.0/24"]
+    end
+
+    Tailnet(("Tailnet<br/>WireGuard"))
+
+    Client -. "direct path<br/>not chosen by OS" .-> Server
+    Client == "1. encrypted via tailscale0" ==> Tailnet
+    Tailnet == "2. arrives at router" ==> Router
+    Router == "3. forwards onto LAN" ==> Server
+
+    classDef bad fill:#fee2e2,stroke:#c00,color:#222
+    class Client,Server,Router bad
+```
+
+After the `/23` workaround. The subnet router advertises `192.168.0.0/23`, a superset that's strictly less specific than the LAN's `/24`. Longest-prefix-match cleanly prefers the native LAN route for local traffic. The Tailscale route still exists in the table, but it only wins for destinations in the `/23` that aren't also in the `/24` (i.e., never, in a single-LAN setup):
+
+```mermaid
+flowchart LR
+    subgraph LAN["LAN: 192.168.1.0/24"]
+        Client["Client<br/>192.168.1.10"]
+        Server["Server<br/>192.168.1.20"]
+        Router["Subnet Router<br/>192.168.1.5<br/>advertises 192.168.0.0/23"]
+    end
+
+    Tailnet(("Tailnet<br/>WireGuard"))
+
+    Client == "direct via eth0<br/>(/24 wins over /23)" ==> Server
+    Router -. "unused for LAN-local traffic" .- Tailnet
+
+    classDef good fill:#dcfce7,stroke:#0a0,color:#222
+    class Client,Server,Router good
+```
+
 **Fix**
 
 Three options, in order from cleanest to hackiest:
