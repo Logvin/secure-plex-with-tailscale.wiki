@@ -8,6 +8,70 @@ Each entry follows the same shape: **Symptom**, **Cause**, **Fix**.
 
 ---
 
+## Subnet router breaks LAN connectivity for clients on the same LAN
+
+**Symptom**
+You have multiple machines on the same physical LAN (say `192.168.1.0/24`), all running the Tailscale client, with one of them also acting as a subnet router advertising that same `192.168.1.0/24` to the tailnet. Before the subnet router is enabled, the LAN machines can ping each other normally. The moment the route is approved and the other LAN clients accept it, those clients lose direct connectivity to other LAN machines. Pings to local IPs fail. Apps that hard-code LAN IPs (database clients, NAS shares, MS SQL Server hostnames pointing at a `192.168.x.x` address) stop working.
+
+Turning the subnet router off restores connectivity immediately.
+
+**Cause**
+IPv4 routing uses longest-prefix-match. When a client has TWO routes for the exact same destination prefix:
+
+1. The native LAN interface — direct, `192.168.1.0/24` via `eth0` or similar
+2. The Tailscale-injected subnet route — also `192.168.1.0/24`, via the `tailscale0` interface, leading to the subnet router
+
+Both routes have identical prefix lengths (`/24` vs `/24`), so longest-prefix-match can't decide. The OS picks based on interface metric, route priority, or routing-daemon idiosyncrasies — which is **non-deterministic across platforms and Tailscale versions**. When the Tailscale route wins, "local" traffic for `192.168.1.x` gets shoved out the `tailscale0` interface, encrypted, sent to the subnet router (which is sitting right next to the originating machine on the same LAN), forwarded out the router's LAN interface, and finally reaches the destination. Latency goes up, and depending on the subnet router platform (looking at you, mobile-OS subnet routers), forwarding may silently drop or NAT the traffic in ways the application can't handle.
+
+This is a documented known issue: [tailscale/tailscale#1227](https://github.com/tailscale/tailscale/issues/1227). It catches people because the standard subnet router quick-start doesn't warn about the same-LAN case.
+
+**Fix**
+
+Three options, in order from cleanest to hackiest:
+
+### Option 1 (recommended): don't run the Tailscale client on machines that share a LAN with the subnet router
+
+The subnet router pattern was designed for clients that **aren't** on the LAN. For LAN clients that need to reach tailnet-only services (machines at other locations, cloud VMs, etc.), give them a static route for `100.64.0.0/10` pointing at the subnet router's LAN IP. Then:
+
+- Local LAN traffic uses the native interface (direct, fast)
+- Tailnet-bound traffic transits the subnet router
+- No route conflict ever exists
+
+Concretely on a LAN client:
+
+```bash
+# Replace 192.168.1.5 with your subnet router's LAN IP
+sudo ip route add 100.64.0.0/10 via 192.168.1.5
+```
+
+(Make it persistent in your distro's standard way, or set it on your LAN DHCP/router as a pushed route.)
+
+### Option 2: keep Tailscale on the LAN clients but tell them NOT to accept subnet routes
+
+If you want the LAN clients on the tailnet for other reasons (you want them addressable by their `100.x.x.x` Tailscale IPs from remote devices), have them join the tailnet but skip route acceptance:
+
+```bash
+sudo tailscale set --accept-routes=false
+```
+
+Now the client is on the tailnet, can be reached directly by other tailnet members, but doesn't accept the conflicting subnet route. Local LAN traffic stays on the native interface.
+
+### Option 3 (workaround, hacky but quick): advertise a SUPERSET CIDR on the subnet router
+
+If your LAN is `192.168.1.0/24`, change the subnet router to advertise `192.168.0.0/23` instead. Now there's no prefix tie:
+
+- Native LAN route: `192.168.1.0/24` (more specific, /24)
+- Tailscale-injected route: `192.168.0.0/23` (less specific, /23)
+
+Longest-prefix-match cleanly prefers the /24 for local traffic. The Tailscale route only kicks in for IPs that fall in the /23 but not the /24 (which is the empty set if your real LAN is only the /24).
+
+This works, but it's leaning on a routing-table technicality to avoid the conflict rather than removing it. If you ever add a second LAN segment in the /23 range, the workaround stops being innocuous. Use this only if Options 1 and 2 aren't possible.
+
+**Why this is so easy to hit**
+Subnet router quick-start guides walk you through setting up the router but don't typically warn about the LAN-client routing conflict. Users add the Tailscale client to every machine they own (it's free, why wouldn't you?), then enable subnet routing for the use case it's actually meant for (remote access), and the same-LAN clients break in a way that looks like a Tailscale bug but is really an IPv4 routing-table consequence. The fix is almost always "don't accept the route on the same-LAN clients" — which Option 1 enforces architecturally, Option 2 toggles per-client, and Option 3 sidesteps via prefix length.
+
+---
+
 ## Plex flags tailnet clients as "remote"
 
 **Symptom**
